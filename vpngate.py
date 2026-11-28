@@ -17,6 +17,8 @@ import io
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -91,19 +93,21 @@ COUNTRY_ZH = {
     "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
 }
 
-# 静态优选域名池（按实测低延迟/低抖动排序，前 8 个优先分配给前排住宅节点）
+# 静态优选域名池（前 5 位为自建自动验活 CNAME，按实测低延迟/低抖动排序，前 8 个优先分配给前排住宅节点）
 EDGE_HOSTS = [
     h.strip()
     for h in os.environ.get(
         "EDGE_HOSTS",
-        # Top 8 fast low-jitter (~190-230ms)
-        "saas.072159.xyz:443,vps.cheng2001.top:8443,baota.us.kg:443,cdn.204910.best:2087,"
-        "tt.78607323.xyz:2096,cf.nyanya.moe:2087,api.gzcrtw.com:2087,cf.xreak.top:443,"
-        # Remaining 15 backup domains (sorted by measured latency)
-        "store.ubi.com:443,serviceshub.samsclub.com:2083,bbs.alipansou.com:443,openai.com:2096,"
-        "www.leics.police.uk:2053,ali.nonull.pp.ua:443,cf-cname.xingpingcn.top:443,www.wto.org:2096,"
-        "cf.vvhan.com:8443,p.etime.vip:2087,www.giannidelprete.it:2053,www.dbs.com.sg:443,"
-        "www.bis.gov:8443,www.sage.com:2083,www.sloomb.com:2087"
+        # Top 5 self-managed auto-failover CNAMEs + 3 fast backup domains
+        "e1.py.xiaoyang1581.cc.cd:443,e2.py.xiaoyang1581.cc.cd:443,e3.py.xiaoyang1581.cc.cd:443,"
+        "e4.py.xiaoyang1581.cc.cd:443,e5.py.xiaoyang1581.cc.cd:443,"
+        "cf.877774.xyz:443,saas.072159.xyz:443,ali.nonull.pp.ua:443,"
+        # Remaining backup domains (dead tt.78607323.xyz:2096 removed)
+        "vps.cheng2001.top:8443,baota.us.kg:443,cdn.204910.best:2087,cf.nyanya.moe:2087,"
+        "api.gzcrtw.com:2087,cf.xreak.top:443,store.ubi.com:443,serviceshub.samsclub.com:2083,"
+        "bbs.alipansou.com:443,openai.com:2096,www.leics.police.uk:2053,cf-cname.xingpingcn.top:443,"
+        "www.wto.org:2096,cf.vvhan.com:8443,p.etime.vip:2087,www.giannidelprete.it:2053,"
+        "www.dbs.com.sg:443,www.bis.gov:8443,www.sage.com:2083,www.sloomb.com:2087"
     ).split(",")
     if h.strip()
 ]
@@ -335,9 +339,48 @@ def fetch_optimal_api_endpoints(api_urls_str):
     return endpoints
 
 
+def _check_single_edge(hp, timeout=4.0):
+    host, _, port_str = hp.rpartition(":")
+    if not host:
+        host, port = hp, 443
+    else:
+        try:
+            port = int(port_str)
+        except ValueError:
+            return False
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host):
+                return True
+    except Exception:
+        return False
+
+
+def verify_edge_endpoints(endpoints, timeout=4.0):
+    if not endpoints:
+        return []
+    status = {}
+    with ThreadPoolExecutor(max_workers=min(16, len(endpoints))) as ex:
+        futs = {ex.submit(_check_single_edge, hp, timeout): hp for hp in endpoints}
+        for fut in as_completed(futs):
+            hp = futs[fut]
+            try:
+                status[hp] = bool(fut.result())
+            except Exception:
+                status[hp] = False
+    alive = [hp for hp in endpoints if status.get(hp)]
+    dead = [hp for hp in endpoints if not status.get(hp)]
+    if dead:
+        log("EDGE POOL", f"剔除不可达入口 ({len(dead)}): {dead}")
+    return alive
+
+
 def get_combined_edge_hosts():
     """
-    合并静态优选域名与优选 API 端点
+    合并静态优选域名与优选 API 端点，并并发验活过滤失效入口
     """
     _entry = os.environ.get("HOSTS_ENTRY", "").strip()
     static_hosts = [e.strip() for e in _entry.split(",") if e.strip()] if _entry else EDGE_HOSTS
@@ -351,8 +394,9 @@ def get_combined_edge_hosts():
             seen.add(h)
             combined.append(h)
 
-    log("EDGE POOL", f"汇总入口地址池: 静态域名 {len(static_hosts)} 个, API 获取 {len(api_hosts)} 个, 合并有效入口共 {len(combined)} 个")
-    return combined if combined else EDGE_HOSTS
+    alive = verify_edge_endpoints(combined, timeout=4.0)
+    log("EDGE POOL", f"汇总入口地址池: 静态 {len(static_hosts)}, API {len(api_hosts)}, 合并 {len(combined)}, 验活通过 {len(alive)}")
+    return alive if alive else EDGE_HOSTS[:5]
 
 
 # ---------------------------------------------------------------------------
