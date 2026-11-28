@@ -348,12 +348,13 @@ def _check_single_edge(hp, timeout=4.0):
             port = int(port_str)
         except ValueError:
             return False
+    sni = "xiaoyang158.cc.cd" if host.endswith(".py.xiaoyang1581.cc.cd") else host
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         with socket.create_connection((host, port), timeout=timeout) as raw:
-            with ctx.wrap_socket(raw, server_hostname=host):
+            with ctx.wrap_socket(raw, server_hostname=sni):
                 return True
     except Exception:
         return False
