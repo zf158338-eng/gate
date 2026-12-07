@@ -166,6 +166,179 @@ def apply_patches():
     vg.build_nodes_text = clean_build_nodes_text
 
 
+
+
+def _parse_ovpn_for_mihomo(ovpn_text):
+    import re
+    info = {
+        "proto": "tcp",
+        "server": None,
+        "port": None,
+        "cipher": "AES-128-CBC",
+        "auth": "SHA1",
+        "ca": "",
+        "cert": "",
+        "key": "",
+    }
+    for tag in ("ca", "cert", "key"):
+        m = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", ovpn_text, re.S)
+        if m:
+            lines = [ln.strip() for ln in m.group(1).strip().splitlines() if ln.strip()]
+            info[tag] = "\n".join(lines)
+    for line in ovpn_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith(";") or s.startswith("<"):
+            continue
+        parts = s.split()
+        if not parts:
+            continue
+        k = parts[0].lower()
+        if k == "proto" and len(parts) >= 2:
+            info["proto"] = "udp" if "udp" in parts[1].lower() else "tcp"
+        elif k == "remote" and len(parts) >= 3:
+            info["server"] = parts[1]
+            try:
+                info["port"] = int(parts[2])
+            except ValueError:
+                pass
+        elif k == "cipher" and len(parts) >= 2:
+            info["cipher"] = parts[1].upper()
+        elif k == "auth" and len(parts) >= 2:
+            info["auth"] = parts[1].upper()
+    return info
+
+
+def _yaml_quote(s):
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _format_proxy_block(p):
+    lines = [
+        f"  - name: {_yaml_quote(p['name'])}",
+        "    type: openvpn",
+        f"    server: {_yaml_quote(p['server'])}",
+        f"    port: {p['port']}",
+        f"    proto: {p['proto']}",
+        f"    udp: {'true' if p['proto'] == 'udp' else 'false'}",
+        "    dev: tun",
+        f"    cipher: {p['cipher']}",
+        f"    auth: {p['auth']}",
+    ]
+    for k in ("ca", "cert", "key"):
+        lines.append(f"    {k}: |")
+        for pem_ln in p[k].splitlines():
+            lines.append(f"      {pem_ln}")
+    return "\n".join(lines)
+
+
+def build_ovpn_clash_files(public_dir="public"):
+    import base64
+    import json
+    pool_path = os.path.join(public_dir, "ovpn_pool.json")
+    if not os.path.exists(pool_path):
+        vg.log("OVPN CLASH", f"跳过: 未找到 {pool_path}")
+        return
+    with open(pool_path, "r", encoding="utf-8") as f:
+        pool = json.load(f)
+
+    proxies = []
+    country_counts = {}
+    for n in pool.get("nodes") or []:
+        b64 = n.get("ovpn_b64") or ""
+        if not b64:
+            continue
+        try:
+            ovpn_text = base64.b64decode(b64).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        parsed = _parse_ovpn_for_mihomo(ovpn_text)
+        if not (parsed["ca"] and parsed["cert"] and parsed["key"]):
+            continue
+        code = str(n.get("country_code") or "").upper()
+        if code in EXCLUDED_COUNTRIES:
+            continue
+        zh = n.get("country_zh") or code or "未知"
+        country_counts[zh] = country_counts.get(zh, 0) + 1
+        idx = country_counts[zh]
+        proxies.append({
+            "name": f"{zh}-住宅-{idx:02d}",
+            "server": parsed["server"] or n.get("ip") or n.get("host"),
+            "port": parsed["port"] or int(n.get("port") or 1194),
+            "proto": parsed["proto"],
+            "cipher": parsed["cipher"],
+            "auth": parsed["auth"],
+            "ca": parsed["ca"],
+            "cert": parsed["cert"],
+            "key": parsed["key"],
+        })
+
+    if not proxies:
+        vg.log("OVPN CLASH", "无可用原生 OpenVPN 住宅节点，跳过生成")
+        return
+
+    gen_at = pool.get("generated_at") or ""
+    proxies_yaml = "\n".join(_format_proxy_block(p) for p in proxies)
+    names_yaml = "\n".join(f"      - {_yaml_quote(p['name'])}" for p in proxies)
+
+    provider_text = (
+        f"# Mihomo Proxy-Provider (Native OpenVPN Residential)\n"
+        f"# Generated: {gen_at} | Nodes: {len(proxies)} | Requires Mihomo >= v1.19.26\n"
+        f"proxies:\n"
+        f"{proxies_yaml}\n"
+    )
+    clash_text = (
+        f"# Native Mihomo/Clash OpenVPN Residential Subscription\n"
+        f"# Generated: {gen_at} | Nodes: {len(proxies)} | Requires Mihomo >= v1.19.26\n"
+        f"mixed-port: 7890\n"
+        f"allow-lan: false\n"
+        f"mode: rule\n"
+        f"log-level: info\n"
+        f"ipv6: false\n"
+        f"dns:\n"
+        f"  enable: true\n"
+        f"  enhanced-mode: fake-ip\n"
+        f"  fake-ip-range: 198.18.0.1/16\n"
+        f"  default-nameserver:\n"
+        f"    - 223.5.5.5\n"
+        f"    - 119.29.29.29\n"
+        f"  nameserver:\n"
+        f"    - https://doh.pub/dns-query\n"
+        f"    - https://dns.alidns.com/dns-query\n"
+        f"  fallback:\n"
+        f"    - https://1.1.1.1/dns-query\n"
+        f"    - https://dns.google/dns-query\n"
+        f"proxies:\n"
+        f"{proxies_yaml}\n"
+        f"proxy-groups:\n"
+        f"  - name: \"🏠 住宅代理\"\n"
+        f"    type: select\n"
+        f"    proxies:\n"
+        f"      - \"⚡ 自动选择\"\n"
+        f"      - DIRECT\n"
+        f"{names_yaml}\n"
+        f"  - name: \"⚡ 自动选择\"\n"
+        f"    type: url-test\n"
+        f"    url: https://www.gstatic.com/generate_204\n"
+        f"    interval: 300\n"
+        f"    tolerance: 150\n"
+        f"    proxies:\n"
+        f"{names_yaml}\n"
+        f"rules:\n"
+        f"  - GEOIP,LAN,DIRECT,no-resolve\n"
+        f"  - GEOIP,CN,DIRECT,no-resolve\n"
+        f"  - MATCH,🏠 住宅代理\n"
+    )
+
+    out_clash = os.path.join(public_dir, "ovpn_clash.yaml")
+    out_prov = os.path.join(public_dir, "ovpn_provider.yaml")
+    with open(out_clash, "w", encoding="utf-8") as f:
+        f.write(clash_text)
+    with open(out_prov, "w", encoding="utf-8") as f:
+        f.write(provider_text)
+    vg.log("OVPN CLASH", f"已生成 {out_clash} & {out_prov} ({len(proxies)} 个原生 OpenVPN 住宅节点)")
+
+
 if __name__ == "__main__":
     apply_patches()
     vg.main()
+    build_ovpn_clash_files("public")
